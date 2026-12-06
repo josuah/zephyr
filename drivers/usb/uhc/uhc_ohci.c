@@ -257,7 +257,7 @@ struct ohci_data {
 	struct ohci_xfer_slot *slots;
 	struct k_sem sem;
 	struct k_thread thread;
-	uint8_t               bulk_toggle[128][32];
+	uint32_t bulk_toggle[128];
 	uint8_t               port_count;
 	bool                  bus_suspended;
 };
@@ -289,15 +289,18 @@ static inline uint8_t ohci_ep_toggle_idx(uint8_t ep)
 
 static inline uint32_t ohci_bulk_toggle_get(struct ohci_data *data, struct uhc_transfer *xfer)
 {
-	return data->bulk_toggle[xfer->udev->addr][ohci_ep_toggle_idx(xfer->ep)] != 0U ?
+	return (data->bulk_toggle[xfer->udev->addr] & 1U << ohci_ep_toggle_idx(xfer->ep)) != 0 ?
 		OHCI_TD_T_DATA1 : OHCI_TD_T_DATA0;
 }
 
 static inline void ohci_bulk_toggle_save(struct ohci_data *data, struct uhc_transfer *xfer,
 					 uint32_t ed_headp)
 {
-	data->bulk_toggle[xfer->udev->addr][ohci_ep_toggle_idx(xfer->ep)] =
-		(ed_headp & OHCI_ED_HEAD_CARRY) != 0U;
+	uint32_t endpoints = data->bulk_toggle[xfer->udev->addr];
+	uint8_t idx = ohci_ep_toggle_idx(xfer->ep);
+
+	endpoints &= ~(1U << idx);
+	endpoints |= ((ed_headp & OHCI_ED_HEAD_CARRY) != 0U) << idx;
 }
 
 static inline uint32_t ohci_phys_addr(void *addr)
@@ -837,8 +840,7 @@ static void ohci_try_schedule_next(const struct device *dev)
 				uint16_t addr = sys_le16_to_cpu(setup->wValue);
 
 				if (addr < ARRAY_SIZE(data->bulk_toggle)) {
-					memset(data->bulk_toggle[addr], 0,
-					       sizeof(data->bulk_toggle[addr]));
+					data->bulk_toggle[addr] = 0;
 				}
 			}
 		}
