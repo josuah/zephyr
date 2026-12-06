@@ -260,9 +260,6 @@ struct ohci_data {
 	uint8_t               bulk_toggle[128][32];
 	uint8_t               port_count;
 	bool                  bus_suspended;
-	/* Root hub emulation, see below */
-	struct usb_device *rh_udev;
-	bool rh_connected;
 };
 
 static inline void *ohci_get_private(const struct device *dev)
@@ -274,9 +271,6 @@ static inline uintptr_t ohci_base(const struct device *dev)
 {
 	return DEVICE_MMIO_NAMED_GET(dev, reg_base);
 }
-
-static inline bool ohci_rh_is_xfer(const struct ohci_data *data,
-				   const struct uhc_transfer *const xfer);
 
 static inline uint32_t ohci_td_cc(const struct ohci_hw_td *td)
 {
@@ -783,24 +777,12 @@ static void ohci_try_schedule_next(const struct device *dev)
 		return;
 	}
 
-	any_ctrl_free = (data->slots[OHCI_CTRL_SLOT].xfer == NULL);
-	any_bulk_free = (ohci_alloc_slot(data, false) != NULL);
-
-	if (!any_ctrl_free && !any_bulk_free) {
-		return;
-	}
-
 	/*
 	 * Walk the pending queue.  Use the _SAFE variant because
 	 * uhc_xfer_return() may remove the node mid-iteration.
 	 */
 	SYS_DLIST_FOR_EACH_CONTAINER_SAFE(&data->uhc_data.ctrl_xfers, xfer, tmp, node) {
 		bool is_ctrl = (xfer->type == USB_EP_TYPE_CONTROL);
-
-		/* The root hub transfers are handled in software. */
-		if (ohci_rh_is_xfer(data, xfer)) {
-			continue;
-		}
 
 		/* Skip transfers already being processed in a slot. */
 		if (ohci_xfer_is_active(data, xfer)) {
@@ -1239,12 +1221,6 @@ static int ohci_root_hub_status(const struct device *const dev,
 	return 0;
 }
 
-static inline bool ohci_rh_is_xfer(const struct ohci_data *data,
-				   const struct uhc_transfer *const xfer)
-{
-	return (data->rh_udev != NULL) && (xfer->udev == data->rh_udev);
-}
-
 static void ohci_irq_handler(const struct device *dev, uint32_t irqs)
 {
 	struct ohci_data *data = ohci_get_private(dev);
@@ -1307,8 +1283,6 @@ static int ohci_init(const struct device *dev)
 	memset(data->hcca, 0, sizeof(*data->hcca));
 	ohci_clear_all_slots(data);
 	data->bus_suspended = false;
-	data->rh_udev = NULL;
-	data->rh_connected = false;
 
 	ohci_rh_init_hub_desc(dev);
 
@@ -1378,9 +1352,6 @@ static int ohci_enable(const struct device *dev)
 	sys_write32(OHCI_INTR_MIE | OHCI_INTR_WDH | OHCI_INTR_RD | OHCI_INTR_RHSC | OHCI_INTR_UE,
 		    ohci_base(dev) + OHCI_INTRENABLE);
 
-	/* The root hub is presented to the host stack as a permanently connected hub */
-	data->rh_connected = true;
-
 	return 0;
 }
 
@@ -1399,11 +1370,6 @@ static int ohci_disable(const struct device *dev)
 			ohci_clear_slot(&data->slots[i]);
 			uhc_xfer_return(dev, xfer, -ECONNRESET);
 		}
-	}
-
-	if (data->rh_connected) {
-		data->rh_connected = false;
-		return 0; //uhc_submit_event(dev, UHC_EVT_DEV_REMOVED, 0);
 	}
 
 	return 0;
