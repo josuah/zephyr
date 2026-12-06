@@ -214,6 +214,8 @@ struct ohci_config {
 	/* Optional reset line, dev is NULL if the controller has no resets property */
 	struct reset_dt_spec reset;
 	void (*irq_enable_func)(const struct device *dev);
+	k_thread_stack_t *stack;
+	size_t stack_size;
 };
 
 /*
@@ -251,9 +253,10 @@ struct ohci_data {
 	/* this needs to be first */
 	struct uhc_data       uhc_data;
 	DEVICE_MMIO_NAMED_RAM(reg_base);
-	struct k_spinlock     lock;
 	struct ohci_hcca      *hcca;
 	struct ohci_xfer_slot *slots;
+	struct k_sem sem;
+	struct k_thread thread;
 	uint8_t               bulk_toggle[128][32];
 	uint8_t               port_count;
 	bool                  bus_suspended;
@@ -768,7 +771,7 @@ static struct ohci_xfer_slot *ohci_alloc_slot(struct ohci_data *data, bool is_ct
 	return NULL;
 }
 
-static int ohci_try_schedule_next(const struct device *dev)
+static void ohci_try_schedule_next(const struct device *dev)
 {
 	struct ohci_data *data = ohci_get_private(dev);
 	struct uhc_transfer *xfer, *tmp;
@@ -777,14 +780,14 @@ static int ohci_try_schedule_next(const struct device *dev)
 	bool any_ctrl_free, any_bulk_free;
 
 	if (!uhc_is_enabled(dev)) {
-		return 0;
+		return;
 	}
 
 	any_ctrl_free = (data->slots[OHCI_CTRL_SLOT].xfer == NULL);
 	any_bulk_free = (ohci_alloc_slot(data, false) != NULL);
 
 	if (!any_ctrl_free && !any_bulk_free) {
-		return 0;
+		return;
 	}
 
 	/*
@@ -889,7 +892,7 @@ static int ohci_try_schedule_next(const struct device *dev)
 		}
 	}
 
-	return 0;
+	return;
 }
 
 /*
@@ -1138,6 +1141,7 @@ static int ohci_hub_clear_port_feature(const struct device *dev,
 		break;
 	case USB_HCFS_PORT_SUSPEND:
 		val = OHCI_RHPS_POCI;
+		ohci_bus_resume(dev);
 		break;
 	case USB_HCFS_PORT_POWER:
 		val = OHCI_RHPS_LSDA;
@@ -1271,12 +1275,11 @@ static void ohci_irq_handler(const struct device *dev, uint32_t irqs)
 		(void)uhc_submit_event(dev, UHC_EVT_ERROR, -EIO);
 	}
 
-	(void)ohci_try_schedule_next(dev);
+	k_sem_give(&data->sem);
 }
 
 static void ohci_isr(const struct device *dev)
 {
-	struct ohci_data *data = ohci_get_private(dev);
 	uint32_t irqs;
 
 	while (true) {
@@ -1292,16 +1295,8 @@ static void ohci_isr(const struct device *dev)
 			return;
 		}
 
-		/*
-		 * Hold the spinlock for the entire handler + status-clear so
-		 * that thread-context paths (ep_enqueue, ep_dequeue, disable)
-		 * that also touch slots or the transfer list cannot race with
-		 * ohci_finish_slot / ohci_try_schedule_next here.
-		 */
-		K_SPINLOCK(&data->lock) {
-			ohci_irq_handler(dev, irqs);
-			sys_write32(irqs, ohci_base(dev) + OHCI_INTRSTATUS);
-		}
+		ohci_irq_handler(dev, irqs);
+		sys_write32(irqs, ohci_base(dev) + OHCI_INTRSTATUS);
 	}
 }
 
@@ -1392,18 +1387,11 @@ static int ohci_enable(const struct device *dev)
 static int ohci_disable(const struct device *dev)
 {
 	struct ohci_data *data = ohci_get_private(dev);
-	k_spinlock_key_t key;
 
 	sys_write32(UINT32_MAX, ohci_base(dev) + OHCI_INTRDISABLE);
 	sys_write32((sys_read32(ohci_base(dev) + OHCI_CONTROL) & ~OHCI_CONTROL_HCFS_MASK) |
 		   OHCI_CONTROL_HCFS_RESET, ohci_base(dev) + OHCI_CONTROL);
 
-	/*
-	 * A pending IRQ may have been latched before INTRDISABLE took effect.
-	 * Hold the spinlock so we cannot race with ohci_finish_slot in the ISR
-	 * when clearing slots and returning transfers.
-	 */
-	key = k_spin_lock(&data->lock);
 	for (size_t i = 0U; i < OHCI_MAX_SLOTS; i++) {
 		if (data->slots[i].xfer != NULL) {
 			struct uhc_transfer *xfer = data->slots[i].xfer;
@@ -1412,7 +1400,6 @@ static int ohci_disable(const struct device *dev)
 			uhc_xfer_return(dev, xfer, -ECONNRESET);
 		}
 	}
-	k_spin_unlock(&data->lock, key);
 
 	if (data->rh_connected) {
 		data->rh_connected = false;
@@ -1440,12 +1427,7 @@ static int ohci_ep_enqueue(const struct device *dev, struct uhc_transfer *const 
 		return ret;
 	}
 
-	K_SPINLOCK(&data->lock) {
-		ret = ohci_try_schedule_next(dev);
-	}
-	if (ret != 0) {
-		LOG_DBG("Schedule xfer ep 0x%02x failed %d", xfer->ep, ret);
-	}
+	k_sem_give(&data->sem);
 
 	return ret;
 }
@@ -1453,9 +1435,6 @@ static int ohci_ep_enqueue(const struct device *dev, struct uhc_transfer *const 
 static int ohci_ep_dequeue(const struct device *dev, struct uhc_transfer *const xfer)
 {
 	struct ohci_data *data = ohci_get_private(dev);
-	k_spinlock_key_t key;
-
-	key = k_spin_lock(&data->lock);
 
 	for (size_t i = 0U; i < OHCI_MAX_SLOTS; i++) {
 		if (data->slots[i].xfer != xfer) {
@@ -1488,19 +1467,29 @@ static int ohci_ep_dequeue(const struct device *dev, struct uhc_transfer *const 
 		}
 		ohci_clear_slot(&data->slots[i]);
 		uhc_xfer_return(dev, xfer, -ECONNRESET);
-		(void)ohci_try_schedule_next(dev);
-		k_spin_unlock(&data->lock, key);
+		k_sem_give(&data->sem);
 		return 0;
 	}
 
 	if (xfer->queued != 0U) {
 		uhc_xfer_return(dev, xfer, -ECONNRESET);
-		k_spin_unlock(&data->lock, key);
 		return 0;
 	}
 
-	k_spin_unlock(&data->lock, key);
 	return -ENOENT;
+}
+
+static void ohci_thread(void *p1, void *p2, void *p3)
+{
+	const struct device *dev = p1;
+	struct ohci_data *data = ohci_get_private(dev);
+
+	while (true) {
+		k_sem_take(&data->sem, K_FOREVER);
+		ohci_lock(dev);
+		ohci_try_schedule_next(dev);
+		ohci_unlock(dev);
+	}
 }
 
 static int ohci_driver_init_register(const struct device *dev)
@@ -1570,12 +1559,23 @@ static int ohci_driver_init(const struct device *dev)
 	}
 
 	k_mutex_init(&data->uhc_data.mutex);
+	k_sem_init(&data->sem, 0, 1);
 
 	data->port_count =
 		(uint8_t)(sys_read32(ohci_base(dev) + OHCI_RH_DESC_A) & OHCI_RHDA_NDP_MASK);
 
 	/* USB 2.0 11.23.2.1: PortPwrCtrlMask should have all bits set to 1. */
 	memset(&hub_desc.other_fields[data->port_count], 0xFF, data->port_count / BITS_PER_BYTE);
+
+	k_thread_create(&data->thread,
+		config->stack,
+		config->stack_size,
+		ohci_thread,
+		(void *)dev, NULL, NULL,
+		K_PRIO_COOP(CONFIG_UHC_OHCI_THREAD_PRIORITY),
+		K_ESSENTIAL,
+		K_NO_WAIT);
+	k_thread_name_set(&data->thread, dev->name);
 
 	LOG_DBG("OHCI revision 0x%08x ports %u", sys_read32(ohci_base(dev) + OHCI_REVISION),
 		data->port_count);
@@ -1670,11 +1670,15 @@ static DEVICE_API(uhc, ohci_api) = {
 	OHCI_IRQ_ENABLE(n);                                                                        \
 	OHCI_CLOCK_DEFINE(n)                                                                       \
                                                                                                    \
+	K_KERNEL_STACK_DEFINE(uhc_ohci_stack_##n, CONFIG_UHC_OHCI_STACK_SIZE)                      \
+                                                                                                   \
 	static const struct ohci_config ohci_config_##n = {                                        \
 		OHCI_REG_INIT(n),                                                                  \
 		.clock_dev = OHCI_CLOCK_DEV(n),                                                    \
 		.clock_subsys = OHCI_CLOCK_SUBSYS(n),                                              \
 		.reset = RESET_DT_SPEC_INST_GET_OR(n, {0}),                                        \
+		.stack = uhc_ohci_stack_##n,                                                       \
+		.stack_size = K_KERNEL_STACK_SIZEOF(uhc_ohci_stack_##n),                           \
 		.irq_enable_func = ohci_irq_enable_func_##n,                                       \
 	};                                                                                         \
                                                                                                    \

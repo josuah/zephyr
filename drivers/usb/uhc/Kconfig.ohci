@@ -56,4 +56,17 @@ config UHC_OHCI_MAX_TDS
 	  allocates one pool of this size for the control slot and for each
 	  bulk/interrupt slot (see UHC_OHCI_BULK_SLOTS).
 
+config UHC_OHCI_THREAD_PRIORITY
+	int "Priority for the OHCI driver thread"
+	default 8
+	help
+	  OHCI driver thread priority, from which the transfer callback function will be called.
+
+config UHC_OHCI_STACK_SIZE
+	int "Stack size for the OHCI driver thread"
+	default 1024
+	help
+	  Aomunt of stack space available for OHCI thread operation, where all event handlers
+	  are executed.
+
 endif # UHC_OHCI
