@@ -259,9 +259,13 @@ struct ohci_data {
 	bool                  bus_suspended;
 	/* Root hub emulation, see below */
 	struct usb_device *rh_udev;
-	struct uhc_transfer *rh_int_xfer;
 	bool rh_connected;
 };
+
+static inline void *ohci_get_private(const struct device *dev)
+{
+	return dev->data;
+}
 
 static inline uintptr_t ohci_base(const struct device *dev)
 {
@@ -663,7 +667,7 @@ static bool ohci_ep_is_active(const struct ohci_data *data, const struct uhc_tra
  */
 static void ohci_setup_bulk_list(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 
 	for (size_t i = 1U; i < OHCI_MAX_SLOTS; i++) {
 		data->slots[i].ed.flags = OHCI_ED_SKIP;
@@ -681,7 +685,7 @@ static void ohci_setup_bulk_list(const struct device *dev)
 
 static void ohci_finish_slot(const struct device *dev, struct ohci_xfer_slot *slot)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	struct uhc_transfer *xfer = slot->xfer;
 	uint32_t ed_headp;
 	int err = 0;
@@ -766,7 +770,7 @@ static struct ohci_xfer_slot *ohci_alloc_slot(struct ohci_data *data, bool is_ct
 
 static int ohci_try_schedule_next(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	struct uhc_transfer *xfer, *tmp;
 	struct ohci_xfer_slot *slot;
 	int ret;
@@ -907,45 +911,39 @@ static int ohci_try_schedule_next(const struct device *dev)
 BUILD_ASSERT(DIV_ROUND_UP(OHCI_RH_MAX_PORTS + 1U, 8U) <= OHCI_RH_EP_IN_MPS,
 	     "Status change bitmap does not fit the endpoint");
 
-static const uint8_t ohci_rh_device_desc[] = {
-	18U,         USB_DESC_DEVICE,
-	0x10U,       0x01U, /* bcdUSB 1.10 */
-	USB_HUB_CLASS_CODE, 0x00U,
-	0x00U,       64U,   /* bMaxPacketSize0 */
-	0x00U,       0x00U, /* idVendor */
-	0x00U,       0x00U, /* idProduct */
-	0x00U,       0x01U, /* bcdDevice */
-	0U,          0U,
-	0U, /* no strings */
-	1U, /* bNumConfigurations */
+/*
+ * 11.23.2.1 Hub Descriptor. Identical wHubCharacteristics for all instances.
+ * D1:D0 Logical Power Switching Mode, Individual port power switching
+ * D4:D3 Over-current Protection Mode, Individual Port Over-current Protection
+ * D6:D5 TT Think Time, minimum (8 FS bit times)
+ * D7 Port Indicators Supported, not supported yet
+ */
+#define OHCI_HUB_CHARACTERISTICS (BIT(0) | BIT(4))
+
+struct ohci_hub_desc {
+	struct usb_hub_descriptor hub;
+	uint8_t other_fields[DIV_ROUND_UP(1 + OHCI_RH_MAX_PORTS, 8) * 2];
+} __packed;
+
+/*
+ * PortPwrCtrlMask is set to all-1s in uhc_ohci_driver_driver_init();
+ * DeviceRemovable stays zeroed, every port reports a removable device.
+ */
+static struct ohci_hub_desc hub_desc = {
+	.hub = {
+		.bDescriptorType = USB_HUB_DESCRIPTOR_TYPE,
+		/* other fields are configured at runtime */
+	},
 };
 
-static const uint8_t ohci_rh_config_desc[] = {
-	/* Configuration */
-	9U, USB_DESC_CONFIGURATION, 25U, 0x00U, /* wTotalLength */
-	1U, 1U, 0U, 0xc0U,                      /* self powered */
-	0U,
-	/* Interface */
-	9U, USB_DESC_INTERFACE, 0U, 0U, 1U, USB_HUB_CLASS_CODE, 0x00U, 0x00U, 0U,
-	/* Status change endpoint */
-	7U, USB_DESC_ENDPOINT, OHCI_RH_EP_IN_ADDR, USB_EP_TYPE_INTERRUPT, OHCI_RH_EP_IN_MPS, 0x00U,
-	255U, /* bInterval */
-};
-
-BUILD_ASSERT(sizeof(ohci_rh_config_desc) == 25U, "wTotalLength mismatch");
-
-static size_t ohci_rh_hub_desc(const struct device *dev, uint8_t *const buf, const size_t size)
+static void ohci_rh_init_hub_desc(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
-	uint32_t rh_desc_a = sys_read32(ohci_base(dev) + OHCI_RH_DESC_A);
-	uint32_t removable = sys_read32(ohci_base(dev) + OHCI_RH_DESC_B) & OHCI_RHDB_DR_MASK;
-	size_t bitmap_len = (data->port_count / 8U) + 1U;
-	size_t len = 7U + 2U * bitmap_len;
+	const struct ohci_data *data = ohci_get_private(dev);
+	const uint32_t rh_desc_a = sys_read32(ohci_base(dev) + OHCI_RH_DESC_A);
+	const uint32_t rh_desc_b = sys_read32(ohci_base(dev) + OHCI_RH_DESC_B);
+	const uint32_t device_removable = FIELD_GET(OHCI_RHDB_DR_MASK, rh_desc_b);
+	const size_t bitmap_len = (data->port_count / 8U) + 1U;
 	uint16_t chars;
-
-	if (size < len) {
-		return 0U;
-	}
 
 	if ((rh_desc_a & OHCI_RHDA_NPS) != 0U) {
 		chars = FIELD_PREP(OHCI_RH_CHAR_LPSM_MASK, 2U);
@@ -961,27 +959,260 @@ static size_t ohci_rh_hub_desc(const struct device *dev, uint8_t *const buf, con
 				    (rh_desc_a & OHCI_RHDA_OCPM) != 0U ? 1U : 0U);
 	}
 
-	buf[0] = (uint8_t)len;
-	buf[1] = USB_HUB_DESCRIPTOR_TYPE;
-	buf[2] = data->port_count;
-	sys_put_le16(chars, &buf[3]);
-	buf[5] = (uint8_t)FIELD_GET(OHCI_RHDA_POTPGT_MASK, rh_desc_a);
-	buf[6] = 0U;
+	hub_desc.hub.bDescLength = sizeof(struct ohci_hub_desc) + 2 * bitmap_len;
+	hub_desc.hub.bNbrPorts = data->port_count;
+	hub_desc.hub.wHubCharacteristics = sys_cpu_to_le16(chars),
+	hub_desc.hub.bPwrOn2PwrGood = FIELD_GET(OHCI_RHDA_POTPGT_MASK, rh_desc_a);
 
 	for (size_t i = 0U; i < bitmap_len; i++) {
-		/* DeviceRemovable, bit 0 is reserved, followed by PortPwrCtrlMask */
-		buf[7U + i] = (uint8_t)(removable >> (8U * i));
-		buf[7U + bitmap_len + i] = 0xffU;
+		/*  DeviceRemovable */
+		hub_desc.other_fields[i] = (uint8_t)(device_removable >> (8 * i));
+		/* PortPwrCtrlMask */
+		hub_desc.other_fields[bitmap_len + i] = 0xffU;
 	}
-
-	return len;
 }
 
-/* Status change bitmap: bit 0 for the hub, bit n for port n */
-static uint16_t ohci_rh_changes(const struct device *dev)
+static int ohci_hub_get_hub_desc(const struct device *dev,
+				 const struct usb_setup_packet *const setup,
+				 struct net_buf *const buf)
 {
-	struct ohci_data *data = dev->data;
-	uint16_t bitmap = 0U;
+	size_t len;
+
+	ARG_UNUSED(dev);
+
+	len = MIN(hub_desc.hub.bDescLength, setup->wLength);
+	net_buf_add_mem(buf, &hub_desc, len);
+
+	return 0;
+}
+
+static int ohci_hub_get_hub_status(const struct device *dev,
+				   const struct usb_setup_packet *const setup,
+				   struct net_buf *const buf)
+{
+	uint32_t status;
+	uint16_t val;
+	size_t len;
+
+	if (buf != NULL) {
+		status = sys_read32(ohci_base(dev) + OHCI_RH_STATUS);
+
+		val = sys_cpu_to_le16(status >> 0 & 0xffff);
+		len = MIN(sizeof(val), setup->wLength);
+		net_buf_add_mem(buf, (uint8_t *)&status, len);
+
+		val = sys_cpu_to_le16(status >> 16 & 0xffff);
+		len = MIN(sizeof(val), setup->wLength - len);
+		net_buf_add_mem(buf, (uint8_t *)&status, len);
+	}
+
+	return 0;
+}
+
+static int ohci_hub_get_port_status(const struct device *dev,
+				    const struct usb_setup_packet *const setup,
+				    struct net_buf *const buf)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t status;
+	uint16_t val;
+	size_t len;
+
+	if (setup->wIndex == 0 || setup->wIndex - 1 >= data->port_count) {
+		return -EPIPE;
+	}
+
+	if (buf != NULL) {
+		status = sys_read32(ohci_base(dev) + OHCI_RH_PORT_STATUS(setup->wIndex - 1));
+
+		/* PortStatus */
+		val = sys_cpu_to_le16(status >> 0 & 0xffff);
+		len = MIN(sizeof(val), setup->wLength);
+		net_buf_add_mem(buf, (uint8_t *)&val, len);
+
+		/* PortChange */
+		val = sys_cpu_to_le16(status >> 16 & 0xffff);
+		len = MIN(sizeof(val), setup->wLength - len);
+		net_buf_add_mem(buf, (uint8_t *)&val, len);
+	}
+
+	return 0;
+}
+
+static int ohci_hub_set_hub_feature(const struct device *dev,
+				    const struct usb_setup_packet *const setup)
+{
+	LOG_ERR("Not supporting enabling over-current or local power");
+
+	return -EPIPE;
+}
+
+static int ohci_bus_suspend(const struct device *dev)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t control;
+
+	if (data->bus_suspended) {
+		return -EALREADY;
+	}
+
+	LOG_INF("Suspending operation");
+
+	control = sys_read32(ohci_base(dev) + OHCI_CONTROL) & ~OHCI_CONTROL_HCFS_MASK;
+	sys_write32(control | OHCI_CONTROL_HCFS_SUSPEND, ohci_base(dev) + OHCI_CONTROL);
+	data->bus_suspended = true;
+
+	return 0;
+}
+
+static int ohci_bus_resume(const struct device *dev)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t control;
+
+	if (!data->bus_suspended) {
+		return -EALREADY;
+	}
+
+	LOG_INF("Resuming operation");
+
+	control = sys_read32(ohci_base(dev) + OHCI_CONTROL) & ~OHCI_CONTROL_HCFS_MASK;
+	sys_write32(control | OHCI_CONTROL_HCFS_RESUME, ohci_base(dev) + OHCI_CONTROL);
+	k_msleep(20);
+	sys_write32(control | OHCI_CONTROL_HCFS_OPERATIONAL |
+		   OHCI_CONTROL_CLE | OHCI_CONTROL_BLE, ohci_base(dev) + OHCI_CONTROL);
+	data->bus_suspended = false;
+
+	return 0;
+}
+
+static int ohci_hub_set_port_feature(const struct device *dev,
+				     const struct usb_setup_packet *const setup)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t val;
+
+	if (setup->wIndex == 0 || setup->wIndex - 1 >= data->port_count) {
+		LOG_ERR("index %u, port_count %u", setup->wIndex, data->port_count);
+		return -EPIPE;
+	}
+
+	switch (setup->wValue) {
+	case USB_HCFS_PORT_ENABLE:
+		val = OHCI_RHPS_PES;
+		break;
+	case USB_HCFS_PORT_SUSPEND:
+		val = OHCI_RHPS_PSS;
+		ohci_bus_suspend(dev);
+		break;
+	case USB_HCFS_PORT_RESET:
+		val = OHCI_RHPS_PRS;
+		break;
+	case USB_HCFS_PORT_POWER:
+		val = OHCI_RHPS_PPS;
+		break;
+	default:
+		LOG_ERR("Unknown port feature 0x%02x", setup->wValue);
+		return -EPIPE;
+	}
+
+	/* The port status register is a set register, only write the bit */
+	sys_write32(val, ohci_base(dev) + OHCI_RH_PORT_STATUS(setup->wIndex - 1));
+
+	return 0;
+}
+
+static int ohci_hub_clear_port_feature(const struct device *dev,
+				       const struct usb_setup_packet *const setup)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t val;
+
+	if (setup->wIndex == 0 || setup->wIndex - 1 >= data->port_count) {
+		return -EPIPE;
+	}
+
+	switch (setup->wValue) {
+	case USB_HCFS_PORT_ENABLE:
+		val = OHCI_RHPS_CCS;
+		break;
+	case USB_HCFS_PORT_SUSPEND:
+		val = OHCI_RHPS_POCI;
+		break;
+	case USB_HCFS_PORT_POWER:
+		val = OHCI_RHPS_LSDA;
+		break;
+	case USB_HCFS_C_PORT_CONNECTION:
+		val = OHCI_RHPS_CSC;
+		break;
+	case USB_HCFS_C_PORT_ENABLE:
+		val = OHCI_RHPS_PESC;
+		break;
+	case USB_HCFS_C_PORT_SUSPEND:
+		val = OHCI_RHPS_PSSC;
+		break;
+	case USB_HCFS_C_PORT_OVER_CURRENT:
+		val = OHCI_RHPS_OCIC;
+		break;
+	case USB_HCFS_C_PORT_RESET:
+		val = OHCI_RHPS_PRSC;
+		break;
+	default:
+		return -EPIPE;
+	}
+
+	/* The port status register is a clear register, only write the bit */
+	sys_write32(val, ohci_base(dev) + OHCI_RH_PORT_STATUS(setup->wIndex - 1));
+
+	return 0;
+}
+
+static int ohci_hub_clear_hub_feature(const struct device *dev,
+				      const struct usb_setup_packet *const setup)
+{
+	switch (setup->wValue) {
+	case USB_HCFS_C_HUB_OVER_CURRENT:
+		sys_write32(OHCI_RHS_OCIC, ohci_base(dev) + OHCI_RH_STATUS);
+		break;
+	case USB_HCFS_C_HUB_LOCAL_POWER:
+		/* No-op */
+		break;
+	default:
+		return -EPIPE;
+	}
+
+	return 0;
+}
+
+static int ohci_root_hub_control(const struct device *dev,
+				 const struct usb_setup_packet *const setup,
+				 struct net_buf *const buf)
+{
+	switch (USB_HUB_CLASS_REQUEST(setup->bmRequestType, setup->bRequest)) {
+	case USB_HUB_GET_HUB_DESCRIPTOR:
+		return ohci_hub_get_hub_desc(dev, setup, buf);
+	case USB_HUB_GET_HUB_STATUS:
+		return ohci_hub_get_hub_status(dev, setup, buf);
+	case USB_HUB_GET_PORT_STATUS:
+		return ohci_hub_get_port_status(dev, setup, buf);
+	case USB_HUB_SET_HUB_FEATURE:
+		return ohci_hub_set_hub_feature(dev, setup);
+	case USB_HUB_SET_PORT_FEATURE:
+		return ohci_hub_set_port_feature(dev, setup);
+	case USB_HUB_CLEAR_HUB_FEATURE:
+		return ohci_hub_clear_hub_feature(dev, setup);
+	case USB_HUB_CLEAR_PORT_FEATURE:
+		return ohci_hub_clear_port_feature(dev, setup);
+	default:
+		return -EPIPE;
+	}
+}
+
+static int ohci_root_hub_status(const struct device *const dev,
+				struct net_buf_simple *const buf)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+	uint32_t bitmap = 0;
 
 	if ((sys_read32(ohci_base(dev) + OHCI_RH_STATUS) & OHCI_RHS_OCIC) != 0U) {
 		bitmap |= BIT(0);
@@ -995,239 +1226,13 @@ static uint16_t ohci_rh_changes(const struct device *dev)
 		}
 	}
 
-	return bitmap;
-}
-
-static void ohci_rh_complete(const struct device *dev, struct uhc_transfer *const xfer,
-			     const void *const src, size_t len, const int err)
-{
-	if ((err == 0) && (src != NULL) && (xfer->buf != NULL)) {
-		len = MIN(len, net_buf_tailroom(xfer->buf));
-		net_buf_add_mem(xfer->buf, src, len);
+	if (bitmap != 0) {
+		bitmap = sys_cpu_to_le32(bitmap);
+		net_buf_simple_add_mem(buf, &bitmap,
+				       MIN(data->port_count, net_buf_simple_tailroom(buf)));
 	}
-
-	uhc_xfer_return(dev, xfer, err);
-}
-
-/*
- * Complete the parked status change transfer if there is anything to report,
- * otherwise wait for the next root hub status change interrupt. The
- * interrupt is disabled when it fires, as the change bits keep it asserted
- * until the hub class clears them.
- */
-static void ohci_rh_status_changed(const struct device *dev)
-{
-	struct ohci_data *data = dev->data;
-	struct uhc_transfer *xfer = data->rh_int_xfer;
-	uint8_t bytes[OHCI_RH_EP_IN_MPS];
-	uint16_t bitmap;
-
-	if (xfer == NULL) {
-		return;
-	}
-
-	bitmap = ohci_rh_changes(dev);
-	if (bitmap == 0U) {
-		sys_write32(OHCI_INTR_RHSC, ohci_base(dev) + OHCI_INTRENABLE);
-		return;
-	}
-
-	LOG_DBG("Root hub status change 0x%04x", bitmap);
-	data->rh_int_xfer = NULL;
-	sys_put_le16(bitmap, bytes);
-	ohci_rh_complete(dev, xfer, bytes, DIV_ROUND_UP(data->port_count + 1U, 8U), 0);
-}
-
-static int ohci_rh_port_feature(const struct device *dev, const uint8_t port,
-				const uint16_t feature, const bool set)
-{
-	uint32_t val;
-
-	if (set) {
-		switch (feature) {
-		case USB_HCFS_PORT_ENABLE:
-			val = OHCI_RHPS_PES;
-			break;
-		case USB_HCFS_PORT_SUSPEND:
-			val = OHCI_RHPS_PSS;
-			break;
-		case USB_HCFS_PORT_RESET:
-			val = OHCI_RHPS_PRS;
-			break;
-		case USB_HCFS_PORT_POWER:
-			val = OHCI_RHPS_PPS;
-			break;
-		default:
-			return -EPIPE;
-		}
-	} else {
-		switch (feature) {
-		case USB_HCFS_PORT_ENABLE:
-			val = OHCI_RHPS_CCS;
-			break;
-		case USB_HCFS_PORT_SUSPEND:
-			val = OHCI_RHPS_POCI;
-			break;
-		case USB_HCFS_PORT_POWER:
-			val = OHCI_RHPS_LSDA;
-			break;
-		case USB_HCFS_C_PORT_CONNECTION:
-			val = OHCI_RHPS_CSC;
-			break;
-		case USB_HCFS_C_PORT_ENABLE:
-			val = OHCI_RHPS_PESC;
-			break;
-		case USB_HCFS_C_PORT_SUSPEND:
-			val = OHCI_RHPS_PSSC;
-			break;
-		case USB_HCFS_C_PORT_OVER_CURRENT:
-			val = OHCI_RHPS_OCIC;
-			break;
-		case USB_HCFS_C_PORT_RESET:
-			val = OHCI_RHPS_PRSC;
-			break;
-		default:
-			return -EPIPE;
-		}
-	}
-
-	/* The port status register is a set/clear register, only write the bit */
-	sys_write32(val, ohci_base(dev) + OHCI_RH_PORT_STATUS(port));
 
 	return 0;
-}
-
-static void ohci_rh_control(const struct device *dev, struct uhc_transfer *const xfer)
-{
-	struct ohci_data *data = dev->data;
-	const struct usb_setup_packet *setup = (const struct usb_setup_packet *)xfer->setup_pkt;
-	uint16_t value = sys_le16_to_cpu(setup->wValue);
-	uint16_t index = sys_le16_to_cpu(setup->wIndex);
-	uint16_t length = sys_le16_to_cpu(setup->wLength);
-	uint8_t type = (setup->bmRequestType >> 5) & 0x3U;
-	uint8_t recipient = setup->bmRequestType & 0x1fU;
-	uint8_t port = (uint8_t)index;
-	uint8_t buf[7U + 2U * (OHCI_RH_MAX_PORTS / 8U + 1U)];
-	const void *src = NULL;
-	size_t len = 0U;
-	uint32_t status;
-	int err = 0;
-
-	if (type == USB_REQTYPE_TYPE_STANDARD) {
-		switch (setup->bRequest) {
-		case USB_SREQ_GET_DESCRIPTOR:
-			if ((value >> 8) == USB_DESC_DEVICE) {
-				src = ohci_rh_device_desc;
-				len = sizeof(ohci_rh_device_desc);
-			} else if ((value >> 8) == USB_DESC_CONFIGURATION) {
-				src = ohci_rh_config_desc;
-				len = sizeof(ohci_rh_config_desc);
-			} else {
-				err = -EPIPE;
-			}
-			break;
-		case USB_SREQ_GET_STATUS:
-			/* Self powered, nothing else to report */
-			sys_put_le16((recipient == USB_REQTYPE_RECIPIENT_DEVICE) ? 1U : 0U, buf);
-			src = buf;
-			len = 2U;
-			break;
-		case USB_SREQ_GET_CONFIGURATION:
-			buf[0] = 1U;
-			src = buf;
-			len = 1U;
-			break;
-		case USB_SREQ_SET_ADDRESS:
-			LOG_DBG("Root hub address %u", value);
-			break;
-		case USB_SREQ_SET_CONFIGURATION:
-		case USB_SREQ_SET_INTERFACE:
-		case USB_SREQ_SET_FEATURE:
-		case USB_SREQ_CLEAR_FEATURE:
-			break;
-		default:
-			err = -EPIPE;
-			break;
-		}
-	} else if ((type == USB_REQTYPE_TYPE_CLASS) &&
-		   ((recipient == USB_REQTYPE_RECIPIENT_DEVICE) || (port == 0U))) {
-		switch (setup->bRequest) {
-		case USB_HCREQ_GET_DESCRIPTOR:
-			len = ohci_rh_hub_desc(dev, buf, sizeof(buf));
-			src = buf;
-			break;
-		case USB_HCREQ_GET_STATUS:
-			status = sys_read32(ohci_base(dev) + OHCI_RH_STATUS);
-			sys_put_le16((status & OHCI_RHS_OCI) != 0U ? USB_HUB_STATUS_OVER_CURRENT
-								   : 0U,
-				     &buf[0]);
-			sys_put_le16((status & OHCI_RHS_OCIC) != 0U ? USB_HUB_CHANGE_OVER_CURRENT
-								    : 0U,
-				     &buf[2]);
-			src = buf;
-			len = 4U;
-			break;
-		case USB_HCREQ_CLEAR_FEATURE:
-			if (value == USB_HCFS_C_HUB_OVER_CURRENT) {
-				sys_write32(OHCI_RHS_OCIC, ohci_base(dev) + OHCI_RH_STATUS);
-			} else if (value != USB_HCFS_C_HUB_LOCAL_POWER) {
-				err = -EPIPE;
-			}
-			break;
-		default:
-			err = -EPIPE;
-			break;
-		}
-	} else if ((type == USB_REQTYPE_TYPE_CLASS) && (port <= data->port_count)) {
-		switch (setup->bRequest) {
-		case USB_HCREQ_GET_STATUS:
-			status = sys_read32(ohci_base(dev) + OHCI_RH_PORT_STATUS(port - 1U));
-			/* The port status and change bits match the hub class layout */
-			sys_put_le16((uint16_t)(status & OHCI_RHPS_STATUS_MASK), &buf[0]);
-			sys_put_le16((uint16_t)(status >> OHCI_RHPS_CHANGE_SHIFT), &buf[2]);
-			src = buf;
-			len = 4U;
-			break;
-		case USB_HCREQ_SET_FEATURE:
-			err = ohci_rh_port_feature(dev, port - 1U, value, true);
-			break;
-		case USB_HCREQ_CLEAR_FEATURE:
-			err = ohci_rh_port_feature(dev, port - 1U, value, false);
-			break;
-		default:
-			err = -EPIPE;
-			break;
-		}
-	} else {
-		err = -EPIPE;
-	}
-
-	if (err != 0) {
-		LOG_WRN("Root hub request 0x%02x 0x%02x not supported", setup->bmRequestType,
-			setup->bRequest);
-	}
-
-	ohci_rh_complete(dev, xfer, src, MIN(len, length), err);
-}
-
-static void ohci_rh_enqueue(const struct device *dev, struct uhc_transfer *const xfer)
-{
-	struct ohci_data *data = dev->data;
-
-	if (xfer->type == USB_EP_TYPE_CONTROL) {
-		ohci_rh_control(dev, xfer);
-	} else if (xfer->ep == OHCI_RH_EP_IN_ADDR) {
-		if (data->rh_int_xfer != NULL) {
-			uhc_xfer_return(dev, xfer, -EBUSY);
-			return;
-		}
-
-		/* Report pending changes right away, otherwise wait for one */
-		data->rh_int_xfer = xfer;
-		ohci_rh_status_changed(dev);
-	} else {
-		uhc_xfer_return(dev, xfer, -EPIPE);
-	}
 }
 
 static inline bool ohci_rh_is_xfer(const struct ohci_data *data,
@@ -1236,39 +1241,12 @@ static inline bool ohci_rh_is_xfer(const struct ohci_data *data,
 	return (data->rh_udev != NULL) && (xfer->udev == data->rh_udev);
 }
 
-/*
- * The ports are only enabled by the hub class once the root hub is
- * enumerated, so the first device at the default address is the root hub.
- */
-static bool ohci_rh_adopt_xfer(struct ohci_data *data, const struct uhc_transfer *const xfer)
-{
-	if ((data->rh_udev == NULL) && data->rh_connected && (xfer->udev->addr == 0U)) {
-		data->rh_udev = xfer->udev;
-	}
-
-	return ohci_rh_is_xfer(data, xfer);
-}
-
-static void ohci_rh_reset(const struct device *dev)
-{
-	struct ohci_data *data = dev->data;
-
-	data->rh_udev = NULL;
-	if (data->rh_int_xfer != NULL) {
-		struct uhc_transfer *xfer = data->rh_int_xfer;
-
-		data->rh_int_xfer = NULL;
-		uhc_xfer_return(dev, xfer, -ECONNRESET);
-	}
-}
-
 static void ohci_irq_handler(const struct device *dev, uint32_t irqs)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 
 	if ((irqs & OHCI_INTR_RHSC) != 0U) {
 		sys_write32(OHCI_INTR_RHSC, ohci_base(dev) + OHCI_INTRDISABLE);
-		ohci_rh_status_changed(dev);
 	}
 
 	if ((irqs & OHCI_INTR_WDH) != 0U) {
@@ -1286,7 +1264,7 @@ static void ohci_irq_handler(const struct device *dev, uint32_t irqs)
 	}
 
 	if ((irqs & OHCI_INTR_RD) != 0U) {
-		(void)uhc_submit_event(dev, UHC_EVT_RWUP, 0);
+		/* TODO handle remote wake-up in the root HUB API */
 	}
 
 	if ((irqs & OHCI_INTR_UE) != 0U) {
@@ -1298,7 +1276,7 @@ static void ohci_irq_handler(const struct device *dev, uint32_t irqs)
 
 static void ohci_isr(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	uint32_t irqs;
 
 	while (true) {
@@ -1329,14 +1307,15 @@ static void ohci_isr(const struct device *dev)
 
 static int ohci_init(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 
 	memset(data->hcca, 0, sizeof(*data->hcca));
 	ohci_clear_all_slots(data);
 	data->bus_suspended = false;
 	data->rh_udev = NULL;
-	data->rh_int_xfer = NULL;
 	data->rh_connected = false;
+
+	ohci_rh_init_hub_desc(dev);
 
 	return 0;
 }
@@ -1351,7 +1330,7 @@ static int ohci_init(const struct device *dev)
  */
 static void ohci_power_ports(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	uint32_t rh_desc_a = sys_read32(ohci_base(dev) + OHCI_RH_DESC_A);
 	uint32_t potpgt_ms = FIELD_GET(OHCI_RHDA_POTPGT_MASK, rh_desc_a) * 2U;
 
@@ -1373,7 +1352,7 @@ static void ohci_power_ports(const struct device *dev)
 
 static int ohci_enable(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	uint32_t control;
 
 	sys_write32(OHCI_CMDSTATUS_HCR, ohci_base(dev) + OHCI_CMDSTATUS);
@@ -1407,12 +1386,12 @@ static int ohci_enable(const struct device *dev)
 	/* The root hub is presented to the host stack as a permanently connected hub */
 	data->rh_connected = true;
 
-	return uhc_submit_event(dev, UHC_EVT_DEV_CONNECTED_FS, 0);
+	return 0;
 }
 
 static int ohci_disable(const struct device *dev)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	k_spinlock_key_t key;
 
 	sys_write32(UINT32_MAX, ohci_base(dev) + OHCI_INTRDISABLE);
@@ -1433,12 +1412,11 @@ static int ohci_disable(const struct device *dev)
 			uhc_xfer_return(dev, xfer, -ECONNRESET);
 		}
 	}
-	ohci_rh_reset(dev);
 	k_spin_unlock(&data->lock, key);
 
 	if (data->rh_connected) {
 		data->rh_connected = false;
-		return uhc_submit_event(dev, UHC_EVT_DEV_REMOVED, 0);
+		return 0; //uhc_submit_event(dev, UHC_EVT_DEV_REMOVED, 0);
 	}
 
 	return 0;
@@ -1451,59 +1429,9 @@ static int ohci_shutdown(const struct device *dev)
 	return 0;
 }
 
-/*
- * The host stack only resets the bus for the root device, which is the
- * emulated root hub. The ports are reset by the hub class instead.
- */
-static int ohci_bus_reset(const struct device *dev)
-{
-	return uhc_submit_event(dev, UHC_EVT_RESETED, 0);
-}
-
-static int ohci_sof_enable(const struct device *dev)
-{
-	ARG_UNUSED(dev);
-	return 0;
-}
-
-static int ohci_bus_suspend(const struct device *dev)
-{
-	struct ohci_data *data = dev->data;
-	uint32_t control;
-
-	if (data->bus_suspended) {
-		return -EALREADY;
-	}
-
-	control = sys_read32(ohci_base(dev) + OHCI_CONTROL) & ~OHCI_CONTROL_HCFS_MASK;
-	sys_write32(control | OHCI_CONTROL_HCFS_SUSPEND, ohci_base(dev) + OHCI_CONTROL);
-	data->bus_suspended = true;
-
-	return uhc_submit_event(dev, UHC_EVT_SUSPENDED, 0);
-}
-
-static int ohci_bus_resume(const struct device *dev)
-{
-	struct ohci_data *data = dev->data;
-	uint32_t control;
-
-	if (!data->bus_suspended) {
-		return -EALREADY;
-	}
-
-	control = sys_read32(ohci_base(dev) + OHCI_CONTROL) & ~OHCI_CONTROL_HCFS_MASK;
-	sys_write32(control | OHCI_CONTROL_HCFS_RESUME, ohci_base(dev) + OHCI_CONTROL);
-	k_msleep(20);
-	sys_write32(control | OHCI_CONTROL_HCFS_OPERATIONAL |
-		   OHCI_CONTROL_CLE | OHCI_CONTROL_BLE, ohci_base(dev) + OHCI_CONTROL);
-	data->bus_suspended = false;
-
-	return uhc_submit_event(dev, UHC_EVT_RESUMED, 0);
-}
-
 static int ohci_ep_enqueue(const struct device *dev, struct uhc_transfer *const xfer)
 {
-	struct ohci_data *data = DEV_DATA(dev);
+	struct ohci_data *data = ohci_get_private(dev);
 	int ret;
 
 	ret = uhc_xfer_append(dev, xfer);
@@ -1513,11 +1441,7 @@ static int ohci_ep_enqueue(const struct device *dev, struct uhc_transfer *const 
 	}
 
 	K_SPINLOCK(&data->lock) {
-		if (ohci_rh_adopt_xfer(data, xfer)) {
-			ohci_rh_enqueue(dev, xfer);
-		} else {
-			ret = ohci_try_schedule_next(dev);
-		}
+		ret = ohci_try_schedule_next(dev);
 	}
 	if (ret != 0) {
 		LOG_DBG("Schedule xfer ep 0x%02x failed %d", xfer->ep, ret);
@@ -1528,17 +1452,10 @@ static int ohci_ep_enqueue(const struct device *dev, struct uhc_transfer *const 
 
 static int ohci_ep_dequeue(const struct device *dev, struct uhc_transfer *const xfer)
 {
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&data->lock);
-
-	if (xfer == data->rh_int_xfer) {
-		data->rh_int_xfer = NULL;
-		uhc_xfer_return(dev, xfer, -ECONNRESET);
-		k_spin_unlock(&data->lock, key);
-		return 0;
-	}
 
 	for (size_t i = 0U; i < OHCI_MAX_SLOTS; i++) {
 		if (data->slots[i].xfer != xfer) {
@@ -1623,7 +1540,7 @@ static int ohci_driver_init_register(const struct device *dev)
 static int ohci_driver_init(const struct device *dev)
 {
 	const struct ohci_config *config = dev->config;
-	struct ohci_data *data = dev->data;
+	struct ohci_data *data = ohci_get_private(dev);
 	int ret;
 
 	ret = ohci_driver_init_register(dev);
@@ -1657,6 +1574,9 @@ static int ohci_driver_init(const struct device *dev)
 	data->port_count =
 		(uint8_t)(sys_read32(ohci_base(dev) + OHCI_RH_DESC_A) & OHCI_RHDA_NDP_MASK);
 
+	/* USB 2.0 11.23.2.1: PortPwrCtrlMask should have all bits set to 1. */
+	memset(&hub_desc.other_fields[data->port_count], 0xFF, data->port_count / BITS_PER_BYTE);
+
 	LOG_DBG("OHCI revision 0x%08x ports %u", sys_read32(ohci_base(dev) + OHCI_REVISION),
 		data->port_count);
 
@@ -1672,12 +1592,10 @@ static DEVICE_API(uhc, ohci_api) = {
 	.enable = ohci_enable,
 	.disable = ohci_disable,
 	.shutdown = ohci_shutdown,
-	.bus_reset = ohci_bus_reset,
-	.sof_enable = ohci_sof_enable,
-	.bus_suspend = ohci_bus_suspend,
-	.bus_resume = ohci_bus_resume,
 	.ep_enqueue = ohci_ep_enqueue,
 	.ep_dequeue = ohci_ep_dequeue,
+	.root_hub_control = ohci_root_hub_control,
+	.root_hub_status = ohci_root_hub_status,
 };
 
 #define OHCI_DECLARE_PCIE(n) IF_ENABLED(DT_INST_ON_BUS(n, pcie), (DEVICE_PCIE_INST_DECLARE(n)))
@@ -1736,7 +1654,7 @@ static DEVICE_API(uhc, ohci_api) = {
 	COND_CODE_1(OHCI_CLOCK_CTLR_IS(n, st_stm32_rcc),                                           \
 		    (static const struct stm32_pclken ohci_pclken_##n =                            \
 			     STM32_CLOCK_INFO(0, DT_DRV_INST(n));),                                \
-		    (BUILD_ASSERT(!DT_INST_NODE_HAS_PROP(n, clocks),                             \
+		    (BUILD_ASSERT(!DT_INST_NODE_HAS_PROP(n, clocks),                               \
 				  "Unsupported OHCI clock controller");))
 
 #define OHCI_CLOCK_SUBSYS(n)                                                                       \
