@@ -705,8 +705,20 @@ static void ohci_setup_bulk_list(const struct device *dev)
 			: 0U;
 	}
 	compiler_barrier();
-	sys_write32((OHCI_MAX_SLOTS > 1U) ? ohci_phys_addr(&data->slots[1U].ed) : 0U,
-		    ohci_base(dev) + OHCI_BULK_HEAD_ED);
+	sys_write32(ohci_phys_addr(&data->slots[1U].ed), ohci_base(dev) + OHCI_BULK_HEAD_ED);
+}
+
+static void ohci_setup_ctrl_list(const struct device *dev)
+{
+	struct ohci_data *data = ohci_get_private(dev);
+
+	data->slots[OHCI_CTRL_SLOT].ed.flags = OHCI_ED_SKIP;
+	data->slots[OHCI_CTRL_SLOT].ed.headp = 0U;
+	data->slots[OHCI_CTRL_SLOT].ed.tailp = 0U;
+	data->slots[OHCI_CTRL_SLOT].ed.next = 0U;
+	compiler_barrier();
+	sys_write32(ohci_phys_addr(&data->slots[OHCI_CTRL_SLOT].ed),
+		    ohci_base(dev) + OHCI_CONTROL_HEAD_ED);
 }
 
 static void ohci_finish_slot(const struct device *dev, struct ohci_xfer_slot *slot)
@@ -716,7 +728,6 @@ static void ohci_finish_slot(const struct device *dev, struct ohci_xfer_slot *sl
 	uint32_t ed_headp;
 	int err = 0;
 	size_t actual_in = 0U;
-	bool is_ctrl;
 
 	if (xfer == NULL) {
 		return;
@@ -761,14 +772,9 @@ static void ohci_finish_slot(const struct device *dev, struct ohci_xfer_slot *sl
 		net_buf_add(xfer->buf, actual_in);
 	}
 
-	is_ctrl = (slot == &data->slots[OHCI_CTRL_SLOT]);
 	LOG_DBG("Complete xfer ep 0x%02x err %d td_count %u actual_in %zu slot %u",
 		xfer->ep, err, slot->td_count, actual_in,
 		(unsigned int)(slot - data->slots));
-
-	if (is_ctrl) {
-		sys_write32(0U, ohci_base(dev) + OHCI_CONTROL_HEAD_ED);
-	}
 
 	/*
 	 * ohci_clear_slot() preserves ed.next and sets OHCI_ED_SKIP, so the
@@ -877,20 +883,15 @@ static void ohci_try_schedule_next(const struct device *dev)
 		LOG_DBG("ED flags=0x%08x head=0x%08x tail=0x%08x count=%u",
 			slot->ed.flags, slot->ed.headp, slot->ed.tailp, slot->td_count);
 
-		/* Ensure all TD/ED writes reach hardware before kicking the HC. */
+		/*
+		 * Clear the SKIP bit to make this ED visible to the HC.
+		 * It is set by ohci_setup_bulk_list() and ohci_clear_slot().
+		 */
+		slot->ed.flags &= ~OHCI_ED_SKIP;
 		compiler_barrier();
-
 		if (is_ctrl) {
-			sys_write32(ohci_phys_addr(&slot->ed),
-				    ohci_base(dev) + OHCI_CONTROL_HEAD_ED);
 			sys_write32(OHCI_CMDSTATUS_CLF, ohci_base(dev) + OHCI_CMDSTATUS);
 		} else {
-			/*
-			 * Clear the SKIP bit to make this ED visible to the HC.
-			 * It is set by ohci_setup_bulk_list() and ohci_clear_slot().
-			 */
-			slot->ed.flags &= ~OHCI_ED_SKIP;
-			compiler_barrier();
 			sys_write32(OHCI_CMDSTATUS_BLF, ohci_base(dev) + OHCI_CMDSTATUS);
 		}
 
@@ -1324,8 +1325,9 @@ static int ohci_enable(const struct device *dev)
 	sys_write32(OHCI_DEFAULT_LS_THRESHOLD, ohci_base(dev) + OHCI_LS_THRESHOLD);
 	sys_write32(ohci_phys_addr(data->hcca), ohci_base(dev) + OHCI_HCCA);
 
-	/* Set up the permanent bulk-list chain before enabling the HC. */
+	/* Set up the permanent bulk/ctrl-list chain before enabling the HC. */
 	ohci_setup_bulk_list(dev);
+	ohci_setup_ctrl_list(dev);
 
 	control = sys_read32(ohci_base(dev) + OHCI_CONTROL);
 	control &= ~OHCI_CONTROL_HCFS_MASK;
@@ -1410,12 +1412,8 @@ static int ohci_ep_dequeue(const struct device *dev, struct uhc_transfer *const 
 			data->slots[i].ed.flags, data->slots[i].ed.headp, data->slots[i].ed.tailp,
 			data->slots[i].tds[0].hw.flags, data->slots[i].tds[0].hw.cbp);
 
-		if (i == OHCI_CTRL_SLOT) {
-			sys_write32(0U, ohci_base(dev) + OHCI_CONTROL_HEAD_ED);
-		} else {
-			data->slots[i].ed.flags |= OHCI_ED_SKIP;
-			compiler_barrier();
-		}
+		data->slots[i].ed.flags |= OHCI_ED_SKIP;
+		compiler_barrier();
 		ohci_clear_slot(&data->slots[i]);
 		uhc_xfer_return(dev, xfer, -ECONNRESET);
 		k_sem_give(&data->sem);
