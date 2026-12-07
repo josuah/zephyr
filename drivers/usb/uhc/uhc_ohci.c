@@ -174,6 +174,33 @@ BUILD_ASSERT(!IS_ENABLED(CONFIG_DCACHE) || IS_ENABLED(CONFIG_NOCACHE_MEMORY),
 #define OHCI_DEFAULT_LS_THRESHOLD      0x0628U
 #define OHCI_PCI_CMD_INTX_DISABLE      BIT(10)
 
+/*
+ * Root hub emulation
+ *
+ * The host stack handles a single device behind a controller, so the root
+ * hub of the controller is presented to it as a full-speed hub device, like
+ * Linux does. The hub class then owns the root hub ports: it powers, resets
+ * and polls them through the hub requests, which are answered from the root
+ * hub registers here, so every port can carry a device at the same time.
+ */
+#define OHCI_RH_EP_IN_ADDR 0x81U
+#define OHCI_RH_EP_IN_MPS  2U
+#define OHCI_RH_MAX_PORTS  15U
+/* wHubCharacteristics: logical power switching and over-current protection modes */
+#define OHCI_RH_CHAR_LPSM_MASK GENMASK(1, 0)
+#define OHCI_RH_CHAR_OCPM_MASK GENMASK(4, 3)
+
+BUILD_ASSERT(DIV_ROUND_UP(OHCI_RH_MAX_PORTS + 1U, 8U) <= OHCI_RH_EP_IN_MPS,
+	     "Status change bitmap does not fit the endpoint");
+
+/*
+ * slot[OHCI_CTRL_SLOT] = control transfers (OHCI control list)
+ * slot[1 .. OHCI_MAX_SLOTS-1] = bulk/interrupt transfers (OHCI bulk list)
+ */
+#define OHCI_CTRL_SLOT  0U
+#define OHCI_MAX_SLOTS  (1U + CONFIG_UHC_OHCI_BULK_SLOTS)
+
+
 struct ohci_hw_ed {
 	uint32_t flags;
 	uint32_t tailp;
@@ -236,18 +263,16 @@ struct ohci_xfer_slot {
 	uint8_t              setup[8] __aligned(8);
 };
 
-/*
- * slot[OHCI_CTRL_SLOT] = control transfers (OHCI control list)
- * slot[1 .. OHCI_MAX_SLOTS-1] = bulk/interrupt transfers (OHCI bulk list)
- */
-#define OHCI_CTRL_SLOT  0U
-#define OHCI_MAX_SLOTS  (1U + CONFIG_UHC_OHCI_BULK_SLOTS)
-
 /* Memory accessed by the host controller, placed in DMA-safe memory */
 struct ohci_dma_mem {
 	struct ohci_hcca      hcca;
 	struct ohci_xfer_slot slots[OHCI_MAX_SLOTS];
 };
+
+struct ohci_hub_desc {
+	struct usb_hub_descriptor hub;
+	uint8_t other_fields[DIV_ROUND_UP(1 + OHCI_RH_MAX_PORTS, 8) * 2];
+} __packed;
 
 struct ohci_data {
 	/* this needs to be first */
@@ -258,6 +283,7 @@ struct ohci_data {
 	struct k_sem sem;
 	struct k_thread thread;
 	uint32_t bulk_toggle[128];
+	struct ohci_hub_desc hub_desc;
 	uint8_t               port_count;
 	bool                  bus_suspended;
 };
@@ -879,53 +905,9 @@ static void ohci_try_schedule_next(const struct device *dev)
 	return;
 }
 
-/*
- * Root hub emulation
- *
- * The host stack handles a single device behind a controller, so the root
- * hub of the controller is presented to it as a full-speed hub device, like
- * Linux does. The hub class then owns the root hub ports: it powers, resets
- * and polls them through the hub requests, which are answered from the root
- * hub registers here, so every port can carry a device at the same time.
- */
-#define OHCI_RH_EP_IN_ADDR 0x81U
-#define OHCI_RH_EP_IN_MPS  2U
-#define OHCI_RH_MAX_PORTS  15U
-/* wHubCharacteristics: logical power switching and over-current protection modes */
-#define OHCI_RH_CHAR_LPSM_MASK GENMASK(1, 0)
-#define OHCI_RH_CHAR_OCPM_MASK GENMASK(4, 3)
-
-BUILD_ASSERT(DIV_ROUND_UP(OHCI_RH_MAX_PORTS + 1U, 8U) <= OHCI_RH_EP_IN_MPS,
-	     "Status change bitmap does not fit the endpoint");
-
-/*
- * 11.23.2.1 Hub Descriptor. Identical wHubCharacteristics for all instances.
- * D1:D0 Logical Power Switching Mode, Individual port power switching
- * D4:D3 Over-current Protection Mode, Individual Port Over-current Protection
- * D6:D5 TT Think Time, minimum (8 FS bit times)
- * D7 Port Indicators Supported, not supported yet
- */
-#define OHCI_HUB_CHARACTERISTICS (BIT(0) | BIT(4))
-
-struct ohci_hub_desc {
-	struct usb_hub_descriptor hub;
-	uint8_t other_fields[DIV_ROUND_UP(1 + OHCI_RH_MAX_PORTS, 8) * 2];
-} __packed;
-
-/*
- * PortPwrCtrlMask is set to all-1s in uhc_ohci_driver_driver_init();
- * DeviceRemovable stays zeroed, every port reports a removable device.
- */
-static struct ohci_hub_desc hub_desc = {
-	.hub = {
-		.bDescriptorType = USB_HUB_DESCRIPTOR_TYPE,
-		/* other fields are configured at runtime */
-	},
-};
-
 static void ohci_rh_init_hub_desc(const struct device *dev)
 {
-	const struct ohci_data *data = ohci_get_private(dev);
+	struct ohci_data *data = ohci_get_private(dev);
 	const uint32_t rh_desc_a = sys_read32(ohci_base(dev) + OHCI_RH_DESC_A);
 	const uint32_t rh_desc_b = sys_read32(ohci_base(dev) + OHCI_RH_DESC_B);
 	const uint32_t device_removable = FIELD_GET(OHCI_RHDB_DR_MASK, rh_desc_b);
@@ -946,16 +928,16 @@ static void ohci_rh_init_hub_desc(const struct device *dev)
 				    (rh_desc_a & OHCI_RHDA_OCPM) != 0U ? 1U : 0U);
 	}
 
-	hub_desc.hub.bDescLength = sizeof(struct ohci_hub_desc) + 2 * bitmap_len;
-	hub_desc.hub.bNbrPorts = data->port_count;
-	hub_desc.hub.wHubCharacteristics = sys_cpu_to_le16(chars),
-	hub_desc.hub.bPwrOn2PwrGood = FIELD_GET(OHCI_RHDA_POTPGT_MASK, rh_desc_a);
+	data->hub_desc.hub.bDescLength = sizeof(struct ohci_hub_desc) + 2 * bitmap_len;
+	data->hub_desc.hub.bNbrPorts = data->port_count;
+	data->hub_desc.hub.wHubCharacteristics = sys_cpu_to_le16(chars),
+	data->hub_desc.hub.bPwrOn2PwrGood = FIELD_GET(OHCI_RHDA_POTPGT_MASK, rh_desc_a);
 
 	for (size_t i = 0U; i < bitmap_len; i++) {
 		/*  DeviceRemovable */
-		hub_desc.other_fields[i] = (uint8_t)(device_removable >> (8 * i));
+		data->hub_desc.other_fields[i] = (uint8_t)(device_removable >> (8 * i));
 		/* PortPwrCtrlMask */
-		hub_desc.other_fields[bitmap_len + i] = 0xffU;
+		data->hub_desc.other_fields[bitmap_len + i] = 0xffU;
 	}
 }
 
@@ -963,12 +945,13 @@ static int ohci_hub_get_hub_desc(const struct device *dev,
 				 const struct usb_setup_packet *const setup,
 				 struct net_buf *const buf)
 {
+	struct ohci_data *data = ohci_get_private(dev);
 	size_t len;
 
 	ARG_UNUSED(dev);
 
-	len = MIN(hub_desc.hub.bDescLength, setup->wLength);
-	net_buf_add_mem(buf, &hub_desc, len);
+	len = MIN(data->hub_desc.hub.bDescLength, setup->wLength);
+	net_buf_add_mem(buf, &data->hub_desc, len);
 
 	return 0;
 }
@@ -1533,7 +1516,8 @@ static int ohci_driver_init(const struct device *dev)
 		(uint8_t)(sys_read32(ohci_base(dev) + OHCI_RH_DESC_A) & OHCI_RHDA_NDP_MASK);
 
 	/* USB 2.0 11.23.2.1: PortPwrCtrlMask should have all bits set to 1. */
-	memset(&hub_desc.other_fields[data->port_count], 0xFF, data->port_count / BITS_PER_BYTE);
+	memset(&data->hub_desc.other_fields[data->port_count], 0xFF,
+	       data->port_count / BITS_PER_BYTE);
 
 	k_thread_create(&data->thread,
 		config->stack,
@@ -1651,9 +1635,11 @@ static DEVICE_API(uhc, ohci_api) = {
 	};                                                                                         \
                                                                                                    \
 	static struct ohci_dma_mem ohci_dma_##n OHCI_DMA_MEM_SECTION;                              \
+                                                                                                   \
 	static struct ohci_data ohci_data_##n = {                                                  \
 		.hcca = &ohci_dma_##n.hcca,                                                        \
 		.slots = ohci_dma_##n.slots,                                                       \
+		.hub_desc.hub.bDescriptorType = USB_HUB_DESCRIPTOR_TYPE,                           \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(n, ohci_driver_init, NULL, &ohci_data_##n, &ohci_config_##n,         \
